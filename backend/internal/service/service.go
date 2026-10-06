@@ -16,8 +16,10 @@ import (
 )
 
 // Service ties the mirror, the policy and the ledger together.
-// The harness sends one request at a time, so a single lock around the
-// live day is enough. Reads of finished days go straight to sqlite.
+// Orders for the live day run under one lock, in seq order. A burst may
+// arrive together: each seq waits its turn. A real gap, with no earlier
+// seq already in flight, is still rejected. Reads of finished days go
+// straight to sqlite.
 type Service struct {
 	db  *store.Store
 	pol policy.Planner
@@ -25,6 +27,11 @@ type Service struct {
 	mu     sync.Mutex
 	active *activeDay
 	curves map[string]*curve
+
+	// queued counts in-flight posts by seq. bells wakes waiters when the
+	// set changes or the next seq is applied.
+	queued map[int]int
+	bells  []chan struct{}
 }
 
 type activeDay struct {
@@ -56,8 +63,16 @@ func New(db *store.Store, pol policy.Planner) *Service {
 		db:     db,
 		pol:    pol,
 		curves: make(map[string]*curve),
+		queued: make(map[int]int),
 	}
 }
+
+// aheadGrace is how long a seq ahead of the mirror waits for an earlier
+// one from the same burst to show up. After that, a lone skip is 409.
+const aheadGrace = 200 * time.Millisecond
+
+// aheadHard is the cap while an earlier seq is actually in flight.
+const aheadHard = 15 * time.Second
 
 type Session struct {
 	DayID  string `json:"day_id"`
@@ -241,19 +256,16 @@ type OnlineResult struct {
 }
 
 // Ingest applies one event and writes the ledger row before returning.
+// Calls for seq N+1, N+2, ... may overlap. They queue and run in order.
 func (s *Service) Ingest(ev model.Event) (any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.active == nil || s.active.eng == nil {
-		return nil, ErrNoDay
-	}
 	if ev.Type != model.WalkIn && ev.Type != model.Online {
 		return nil, fmt.Errorf("%w: type %q", ErrBadInput, ev.Type)
 	}
-	want := s.active.curve.processed + 1
-	if ev.Seq != want {
-		return nil, &OrderError{Expected: want}
+	if err := s.waitTurn(ev.Seq); err != nil {
+		return nil, err
 	}
+	defer s.unlockTurn(ev.Seq)
+	want := ev.Seq
 	for _, ln := range ev.Lines {
 		if _, ok := s.active.eng.Shelf(ln.ItemID); !ok {
 			return nil, fmt.Errorf("%w: unknown item %s", ErrBadInput, ln.ItemID)
@@ -345,6 +357,105 @@ func (s *Service) Ingest(ev model.Event) (any, error) {
 		return nil, err
 	}
 	return resp, nil
+}
+
+// waitTurn returns with s.mu held when seq is the next order to apply.
+func (s *Service) waitTurn(seq int) error {
+	s.mu.Lock()
+	s.queued[seq]++
+	s.ring()
+	grace := time.Now().Add(aheadGrace)
+	hard := time.Now().Add(aheadHard)
+	for {
+		if s.active == nil || s.active.eng == nil {
+			s.drop(seq)
+			s.mu.Unlock()
+			return ErrNoDay
+		}
+		want := s.active.curve.processed + 1
+		if seq == want {
+			return nil
+		}
+		if seq < want {
+			s.drop(seq)
+			s.mu.Unlock()
+			return &OrderError{Expected: want}
+		}
+		waitingOn := s.earlier(seq)
+		deadline := grace
+		if waitingOn {
+			deadline = hard
+		}
+		if !waitingOn && time.Now().After(grace) {
+			s.drop(seq)
+			s.mu.Unlock()
+			return &OrderError{Expected: want}
+		}
+		if time.Now().After(hard) {
+			s.drop(seq)
+			s.mu.Unlock()
+			return &OrderError{Expected: want}
+		}
+		s.park(deadline)
+	}
+}
+
+func (s *Service) earlier(seq int) bool {
+	for q, n := range s.queued {
+		if q < seq && n > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) drop(seq int) {
+	s.queued[seq]--
+	if s.queued[seq] <= 0 {
+		delete(s.queued, seq)
+	}
+	s.ring()
+}
+
+func (s *Service) unlockTurn(seq int) {
+	s.drop(seq)
+	s.mu.Unlock()
+}
+
+// park waits until ring or the deadline. Caller holds s.mu.
+func (s *Service) park(until time.Time) {
+	ch := make(chan struct{}, 1)
+	s.bells = append(s.bells, ch)
+	s.mu.Unlock()
+	timer := time.NewTimer(time.Until(until))
+	select {
+	case <-ch:
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	case <-timer.C:
+	}
+	s.mu.Lock()
+	kept := s.bells[:0]
+	for _, b := range s.bells {
+		if b != ch {
+			kept = append(kept, b)
+		}
+	}
+	s.bells = kept
+}
+
+func (s *Service) ring() {
+	for _, ch := range s.bells {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	s.bells = nil
 }
 
 func (s *Service) Summary(dayID string) (model.Summary, error) {

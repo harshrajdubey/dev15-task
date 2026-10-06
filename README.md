@@ -44,7 +44,7 @@ Three tables:
 - `day_items` — shelf quantity and per-item counters, ordered by the position in the load payload.
 - `ledger` — one row per processed event, primary key `(day_id, seq)`, with the line outcomes as JSON plus the cumulative cost after that event.
 
-Writes are buffered. The request path appends the order to a slice and returns. A background goroutine commits about 400 orders in one transaction, and only the last order of the day waits until that commit (and every batch ahead of it) has landed. The live dashboard reads the in-memory mirror, so it does not sit behind the batch. `GET /api/v1/day/:day_id/events` for the day currently in memory is served from that log; once another day is loaded, the same route reads `ledger` ordered by `seq`.
+Writes are buffered. The request path appends the order to a slice and returns. A background goroutine commits about 400 orders in one transaction, and only the last order of the day waits until that commit (and every batch ahead of it) has landed. Several orders may be in flight at once: each `seq` waits until it is the next one, then the shelf update runs. A skipped `seq`, with nothing earlier already on its way, is still `409`. The live dashboard reads the in-memory mirror, so it does not sit behind the batch. `GET /api/v1/day/:day_id/events` for the day currently in memory is served from that log; once another day is loaded, the same route reads `ledger` ordered by `seq`.
 
 ### 1.3 High-Rate UI State Management (50 events/s)
 

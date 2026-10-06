@@ -3,9 +3,12 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"mallops/internal/model"
@@ -119,6 +122,81 @@ func TestHealthAndOutOfOrder(t *testing.T) {
 	res.Body.Close()
 	if len(days) != 1 || days[0].DayID != "tiny" || days[0].TotalCost != 730 {
 		t.Fatalf("history %+v", days)
+	}
+}
+
+func TestBurstIngest(t *testing.T) {
+	ts := newTestServer(t)
+	defer ts.Close()
+
+	const n = 500
+	const workers = 40
+	items := []model.Item{{
+		ID: "X", Name: "X", Category: "c",
+		UnitPrice: 100, InitialShelf: 30, RefillPer: 5, PullPer: 9,
+	}}
+	events := make([]model.Event, n)
+	for i := 0; i < n; i++ {
+		typ := model.WalkIn
+		if i%2 == 0 {
+			typ = model.Online
+		}
+		events[i] = model.Event{
+			Seq: i + 1, Ts: i, Type: typ, OrderID: "b",
+			Lines: []model.Line{{ItemID: "X", Qty: 1}},
+		}
+	}
+	res := postJSON(t, ts.URL+"/api/v1/day/load", map[string]any{
+		"day_id": "burst", "items": items, "events": events,
+	})
+	res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Fatalf("load %d", res.StatusCode)
+	}
+
+	var next atomic.Int64
+	next.Store(1)
+	errCh := make(chan error, workers)
+	var wg sync.WaitGroup
+	client := ts.Client()
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				seq := int(next.Add(1) - 1)
+				if seq > n {
+					return
+				}
+				raw, _ := json.Marshal(events[seq-1])
+				resp, err := client.Post(ts.URL+"/api/v1/day/events", "application/json", bytes.NewReader(raw))
+				if err != nil {
+					errCh <- err
+					return
+				}
+				resp.Body.Close()
+				if resp.StatusCode != 200 {
+					errCh <- fmt.Errorf("seq %d -> %d", seq, resp.StatusCode)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	res, err := http.Get(ts.URL + "/api/v1/day/burst/summary")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sum model.Summary
+	json.NewDecoder(res.Body).Decode(&sum)
+	res.Body.Close()
+	if sum.Status != "finished" || sum.EventsProcessed != n {
+		t.Fatalf("status %s processed %d", sum.Status, sum.EventsProcessed)
 	}
 }
 
