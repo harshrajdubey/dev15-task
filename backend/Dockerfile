@@ -9,8 +9,9 @@ FROM alpine:3.20
 RUN apk add --no-cache ca-certificates wget
 WORKDIR /app
 COPY --from=build /out/mallops /app/mallops
-ENV PORT=8080 \
+ARG PORT=8080
+ENV PORT=${PORT} \
     DATABASE_PATH=/data/mall.db \
     POLICY=dp
-EXPOSE 8080
+EXPOSE ${PORT}
 CMD ["/app/mallops"]

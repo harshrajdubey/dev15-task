@@ -129,6 +129,6 @@ Planning times are what `/day/load` printed: 0.42 s for day 1 (`opt=973284900`) 
 3. **Refill delivers a fixed 50 units instead of restoring `initial_shelf_qty`.**
    That is the body of `applyRefill`: the `moved` quantity (what we pay for) and `NewShelf` (where the shelf ends up). Today both are `initial`. A fixed batch changes those two lines and nothing else in the engine.
 
-## 5. Deployment Information (Optional Bonus)
+## 5. Deployment Information
 
-Not deployed. `docker compose up --build` is the run path.
+Live at `https://hrd.sanghtech.com`.
